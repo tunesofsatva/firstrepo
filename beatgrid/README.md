@@ -77,6 +77,36 @@ originals to the **Trash** (recoverable). One good track remains.
 > `collection.nml` is never overwritten, and nothing is deleted unless *you* run
 > the delete file yourself.
 
+## Check one playlist (read-only)
+
+To see how well every track in **one Traktor playlist** is gridded right now —
+without changing anything — give it the playlist name (Traktor can stay open):
+
+```
+bash 3-check-playlist.sh "Telugu Dance"
+bash 3-check-playlist.sh "Telugu Dance" "Deepali"   # if several playlists share the name
+```
+
+For each track it measures how far the beat walks away from the grid you have
+set, and tells you what to change by hand:
+
+| Verdict | Meaning |
+|---|---|
+| **GOOD** | Leave it alone. |
+| **WANDERS (ok)** | Your BPM is already the best one number can do; the song breathes a little. |
+| **SET BPM x** | Type this BPM into Traktor. |
+| **GRID SHIFTED** | BPM is right — nudge the grid onto the beat (it says which way). |
+| **DRIFTS** | The tempo really wanders — needs a quantized copy. |
+| **NOT GRIDDED** | No grid yet — the BPM to set is given. |
+
+The full list is saved as `beatgrid-playlist-<name>.xlsx` in this folder. If it
+says the playlist isn't found, Traktor hasn't saved it yet — quit Traktor once
+and run it again.
+
+> It can't tell a grid that sits *exactly* half a beat off (on the off-beat)
+> from a correct one — in house music the off-beat is as punchy as the kick.
+> You'll spot that at a glance in Traktor's waveform.
+
 Everything below is the detailed reference — you can ignore it unless you want
 the individual commands.
 

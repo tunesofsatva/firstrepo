@@ -437,6 +437,362 @@ def triage(collection, out_dir):
 
 
 # ---------------------------------------------------------------------------
+# Playlist check (read-only): for every track in ONE Traktor playlist, measure
+# how far the kick walks away from the grid that is set in Traktor right now,
+# and say what - if anything - to change by hand. Nothing is written anywhere
+# except the report.
+# ---------------------------------------------------------------------------
+ONSET_BIAS_MS = 13.0     # the onset detector lands ~13 ms after the true attack
+GOOD_SPAN_MS = 50.0      # beat stays within +-25 ms of the grid over the track
+GOOD_ANCHOR_MS = 45.0    # grid line within this of the beat (allows decoder slop)
+FIXABLE_SPAN_MS = 120.0  # best single BPM keeps it within +-60 ms -> just set BPM
+BIG_BPM_ERROR = 0.5      # Traktor's BPM this far off is wrong outright
+
+
+def _grid_offsets(env, sr, bpm, anchors, win_sec=8.0, hop_sec=4.0):
+    """Where the beat lands relative to a grid (bpm + grid-marker times in s),
+    window by window. Returns (times, offsets_ms).
+
+    Measured modulo HALF a beat: kick, off-beat bassline and hi-hats then all
+    fold onto the same point instead of competing (in house music the off-beat
+    is as punchy as the kick, and a full-beat fold flips between them). The
+    offsets are unwrapped, so a beat that slowly walks off the grid reads as a
+    slope. Windows with no clear pulse (breakdowns, intros) are skipped."""
+    import numpy as np
+    fp = bg.HOP / sr
+    p = 30.0 / bpm                           # half a beat
+    t = np.arange(len(env)) * fp
+    W, H = int(win_sec / fp), max(1, int(hop_sec / fp))
+    nb = max(8, int(round(p / fp)))
+    anchors = sorted(anchors) or [0.0]
+    times, phases = [], []
+    for st in range(0, max(1, len(env) - W + 1), H):
+        seg = slice(st, st + W)
+        centre = t[st] + win_sec / 2
+        a = anchors[0]
+        for m in anchors:                   # a later grid marker re-phases
+            if m <= centre:
+                a = m
+        b = np.floor(np.mod(t[seg] - a, p) / p * nb).astype(int)
+        b[b >= nb] = nb - 1
+        h = np.bincount(b, weights=env[seg], minlength=nb)
+        if h.mean() <= 0 or h.max() / h.mean() < 1.5:
+            continue
+        k = int(np.argmax(h))
+        lo, hi = h[(k - 1) % nb], h[(k + 1) % nb]
+        den = lo - 2 * h[k] + hi
+        d = 0.5 * (lo - hi) / den if den != 0 else 0.0
+        phases.append((k + 0.5 + float(np.clip(d, -0.5, 0.5))) / nb * 2 * np.pi)
+        times.append(centre)
+    if not phases:
+        return np.array([]), np.array([])
+    ph = np.angle(np.exp(1j * (np.array(phases) - 2 * np.pi * ONSET_BIAS_MS / 1000.0 / p)))
+    off = np.unwrap(ph) / (2 * np.pi) * p * 1000.0
+    return np.array(times), off
+
+
+def _span(off):
+    import numpy as np
+    if len(off) < 3:
+        return float("nan")
+    return float(np.percentile(off, 95) - np.percentile(off, 5))
+
+
+def _wrap_ms(x, period_ms):
+    return (x + period_ms / 2) % period_ms - period_ms / 2
+
+
+def check_track(path, cur_bpm, markers_ms, bpm_min=70.0, bpm_max=180.0):
+    """Judge one track's current Traktor grid. Returns a dict with a status of
+    GOOD / WANDERS / GRID SHIFTED / SET BPM / DRIFTS / NOT GRIDDED and the
+    numbers behind it."""
+    import numpy as np
+    y, sr = bg.decode_to_mono(path)
+    env = bg.onset_envelope(y, sr)
+    best, _ = bg.estimate_tempo(env, sr, bpm_min, bpm_max)
+    res = {"duration": len(y) / sr, "measured_bpm": best}
+
+    # Octave: keep whatever octave the user gridded at (half/double-time is fine)
+    ref = cur_bpm if cur_bpm and cur_bpm > 0 else best
+    k = int(round(np.log2(ref / best)))
+    to_user = 2.0 ** k
+
+    # Best single BPM: the comb estimate, the slope-corrected current BPM, and
+    # the nearest whole number - keep whichever holds the beat tightest.
+    cands = {best, round(best, 2), float(round(best))}
+    cur_eff = None
+    anchors = [m / 1000.0 for m in markers_ms]
+    if cur_bpm and cur_bpm > 0:
+        cur_eff = cur_bpm / to_user              # Traktor BPM in the music's octave
+        cands.add(round(cur_eff, 3))
+        tt, off = _grid_offsets(env, sr, cur_eff, anchors or [0.0])
+        if len(off) >= 3 and abs(cur_eff - best) <= BIG_BPM_ERROR:
+            slope = np.polyfit(tt, off, 1)[0]    # ms per second
+            cands.add(cur_eff / (1.0 + slope / 1000.0))
+    scored = sorted((_span(_grid_offsets(env, sr, c, [0.0])[1]), c) for c in cands)
+    scored = [(s, c) for s, c in scored if np.isfinite(s)] or [(float("nan"), best)]
+    best_span, best_bpm = scored[0]
+    for s, c in scored:                          # prefer a whole number if as good
+        if c == round(c) and s <= max(GOOD_SPAN_MS, best_span + 10):
+            best_span, best_bpm = s, c
+            break
+    suggest = round(best_bpm * to_user, 2)
+    res.update(best_span=best_span, suggest=suggest)
+
+    if cur_eff is None or not markers_ms:
+        res["status"] = "NOT GRIDDED"
+        return res
+
+    _, off = _grid_offsets(env, sr, cur_eff, anchors)
+    span = _span(off)
+    half_ms = 30000.0 / cur_eff
+    anchor = float(_wrap_ms(np.median(off), half_ms)) if len(off) else float("nan")
+    res.update(span=span, anchor=anchor, octave=k)
+    same_bpm = abs(suggest - cur_bpm) < 0.01
+
+    if np.isfinite(best_span) and best_span > FIXABLE_SPAN_MS:
+        res["status"] = "DRIFTS"                 # no single BPM can hold it
+    elif abs(cur_eff - best_bpm) > BIG_BPM_ERROR:
+        res["status"] = "SET BPM"                # far off - no need to measure
+    elif not np.isfinite(span):
+        res["status"] = "UNCLEAR"
+    elif span <= GOOD_SPAN_MS:
+        res["status"] = "GOOD" if abs(anchor) <= GOOD_ANCHOR_MS else "GRID SHIFTED"
+    elif same_bpm or best_span > span - 15:
+        res["status"] = "WANDERS"                # already the best one BPM can do
+    else:
+        res["status"] = "SET BPM"
+    return res
+
+
+def _entry_key(entry):
+    loc = entry.find("LOCATION")
+    if loc is None:
+        return None
+    return ((loc.get("VOLUME") or "") + (loc.get("DIR") or "") +
+            (loc.get("FILE") or ""))
+
+
+def find_playlists(tree, name):
+    """Every playlist called `name` (case-insensitive) as (folder trail, keys);
+    falls back to playlists whose name merely contains it."""
+    pls = tree.getroot().find("PLAYLISTS")
+    exact, partial = [], []
+    if pls is None:
+        return exact
+
+    def walk(node, trail):
+        nm = node.get("NAME", "")
+        if node.get("TYPE") == "PLAYLIST":
+            pl = node.find("PLAYLIST")
+            keys = [pk.get("KEY") for pk in pl.iter("PRIMARYKEY")] if pl is not None else []
+            if nm.strip().lower() == name.strip().lower():
+                exact.append((trail + [nm], keys))
+            elif name.strip().lower() in nm.lower():
+                partial.append((trail + [nm], keys))
+        sub = node.find("SUBNODES")
+        if sub is not None:
+            nxt = trail + ([nm] if nm and nm != "$ROOT" else [])
+            for ch in sub.findall("NODE"):
+                walk(ch, nxt)
+
+    for n in pls.findall("NODE"):
+        walk(n, [])
+    return exact or partial
+
+
+def _all_playlist_names(tree):
+    pls = tree.getroot().find("PLAYLISTS")
+    return [n.get("NAME") for n in pls.iter("NODE")
+            if n.get("TYPE") == "PLAYLIST"] if pls is not None else []
+
+
+def _verdict_text(r, cur):
+    s = r.get("status")
+    half = " (Traktor is at half/double time - fine)" if r.get("octave") else ""
+    if s == "GOOD":
+        return "GOOD", f"nothing - beat stays within +-{r['span'] / 2:.0f} ms{half}"
+    if s == "WANDERS":
+        return "WANDERS (ok)", (f"nothing to change - {cur:.2f} is already the best one "
+                                f"BPM can do; the song itself breathes +-{r['span'] / 2:.0f} ms. "
+                                "Mixable; quantize only if it bothers you")
+    if s == "GRID SHIFTED":
+        a = r["anchor"]
+        way = "later (->)" if a > 0 else "earlier (<-)"
+        return "GRID SHIFTED", (f"BPM is right; grid lines sit ~{abs(a):.0f} ms "
+                                f"{'before' if a > 0 else 'after'} the beat - nudge the grid {way}")
+    if s == "SET BPM":
+        walk = (f"beat walks {r['span']:.0f} ms off the grid over the song"
+                if r.get("span") == r.get("span") and r.get("span") is not None
+                and abs(r["suggest"] - cur) <= BIG_BPM_ERROR * 2 ** (r.get("octave") or 0)
+                else "BPM is clearly off")
+        return f"SET BPM {r['suggest']:.2f}", (
+            f"now {cur:.2f}: {walk}; at {r['suggest']:.2f} it stays within "
+            f"+-{r['best_span'] / 2:.0f} ms. Keep the first grid line on the first kick")
+    if s == "DRIFTS":
+        return "DRIFTS", (f"tempo really wanders - even the best single BPM ({r['suggest']:.2f}) "
+                          f"is still +-{r['best_span'] / 2:.0f} ms off. Needs a quantized copy")
+    if s == "NOT GRIDDED":
+        return "NOT GRIDDED", (f"no grid in Traktor yet - set BPM {r['suggest']:.2f} "
+                               "(Traktor's auto-grid places the first line)")
+    if s == "UNCLEAR":
+        return "UNCLEAR", "no steady beat found (ambient/rubato?) - check by ear"
+    return s or "?", r.get("note", "")
+
+
+def playlist_check(collection, name, folder_hint, out_dir):
+    collection = os.path.expanduser(collection)
+    tree = ET.parse(collection)
+    found = find_playlists(tree, name)
+    if folder_hint:
+        h = folder_hint.lower()
+        found = [f for f in found if any(h in part.lower() for part in f[0])]
+    if not found:
+        print(f'No playlist called "{name}"' +
+              (f' inside a folder matching "{folder_hint}"' if folder_hint else "") + ".")
+        names = sorted(set(_all_playlist_names(tree)))
+        print("Playlists in this collection:\n  " + "\n  ".join(names[:80]))
+        print("\n(If you only just made the playlist, Traktor may not have saved it "
+              "yet - quit Traktor once so it saves, then run this again.)")
+        return None
+    if len(found) > 1:
+        print(f'{len(found)} playlists match "{name}":')
+        for trail, keys in found:
+            print(f"  {' / '.join(trail)}   ({len(keys)} tracks)")
+        print('Run again adding part of the folder name, e.g.  "Deepali"')
+        return None
+
+    trail, keys = found[0]
+    print(f"Playlist : {' / '.join(trail)}")
+    print(f"Tracks   : {len(keys)}   (read-only - nothing in Traktor is changed)\n")
+
+    col = tree.getroot().find("COLLECTION")
+    by_key, by_dirfile, by_file = {}, {}, {}
+    for e in col.findall("ENTRY"):
+        key = _entry_key(e)
+        if not key:
+            continue
+        loc = e.find("LOCATION")
+        by_key[key] = e
+        by_dirfile[(loc.get("DIR") or "") + (loc.get("FILE") or "")] = e
+        by_file.setdefault(loc.get("FILE") or "", []).append(e)
+
+    rows = []
+    for i, key in enumerate(keys, 1):
+        e = by_key.get(key)
+        if e is None:
+            for dirfile in by_dirfile:
+                if key.endswith(dirfile):
+                    e = by_dirfile[dirfile]
+                    break
+        if e is None:
+            fname = key.split("/:")[-1]
+            if len(by_file.get(fname, [])) == 1:
+                e = by_file[fname][0]
+        label = (key or "").split("/:")[-1]
+        row = {"n": i, "name": label, "path": "", "cur": None, "verdict": "",
+               "todo": "", "suggest": None, "span": None, "anchor": None,
+               "best_span": None}
+        if e is None:
+            row.update(verdict="NOT IN COLLECTION", todo="track missing from collection")
+        else:
+            loc = e.find("LOCATION")
+            path = tn.location_to_path(loc)
+            artist, title = e.get("ARTIST") or "", e.get("TITLE") or ""
+            row["name"] = f"{artist} - {title}" if artist and title else (title or label)
+            row["path"] = path
+            t = e.find("TEMPO")
+            cur = float(t.get("BPM")) if t is not None and t.get("BPM") else None
+            markers = [float(c.get("START")) for c in e.findall("CUE_V2")
+                       if c.get("TYPE") == "4" and c.get("START")]
+            row["cur"] = cur
+            if not os.path.exists(path):
+                row.update(verdict="FILE MISSING", todo=f"not found on disk: {path}")
+            else:
+                try:
+                    r = check_track(path, cur, markers)
+                    v, todo = _verdict_text(r, cur)
+                    row.update(verdict=v, todo=todo, suggest=r.get("suggest"),
+                               span=r.get("span"), anchor=r.get("anchor"),
+                               best_span=r.get("best_span"), status=r.get("status"))
+                except Exception as ex:
+                    row.update(verdict="ERROR", todo=str(ex))
+        rows.append(row)
+        icon = {"GOOD": "OK ", "WANDERS": "ok~", "GRID SHIFTED": "<->",
+                "SET BPM": "BPM", "DRIFTS": "!! ", "NOT GRIDDED": "?? "}.get(
+                    row.get("status"), "-- ")
+        curtxt = f"{row['cur']:.2f}" if row["cur"] else "  -   "
+        print(f"{i:>3}. [{icon}] Traktor {curtxt:>7} | {row['verdict']:<16} | {row['name']}")
+        if row.get("status") != "GOOD" or "half/double" in row["todo"]:
+            print(f"      -> {row['todo']}")
+
+    safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in trail[-1]).strip()
+    os.makedirs(out_dir, exist_ok=True)
+    xlsx = os.path.join(out_dir, f"beatgrid-playlist-{safe}.xlsx")
+    try:
+        _write_playlist_xlsx(rows, xlsx, " / ".join(trail))
+    except ImportError:
+        xlsx = xlsx[:-5] + ".csv"
+        with open(xlsx, "w") as f:
+            f.write("n,track,traktor_bpm,verdict,what_to_do,suggested_bpm,path\n")
+            for r in rows:
+                f.write(f'{r["n"]},"{r["name"]}",{r["cur"] or ""},"{r["verdict"]}",'
+                        f'"{r["todo"]}",{r["suggest"] or ""},"{r["path"]}"\n')
+
+    from collections import Counter
+    c = Counter(r.get("status", "OTHER") for r in rows)
+    print("\n---------------- SUMMARY ----------------")
+    print(f"  Gridded fine (leave alone) : {c.get('GOOD', 0)}")
+    print(f"  Fine, song breathes a bit  : {c.get('WANDERS', 0)}")
+    print(f"  Change the BPM by hand     : {c.get('SET BPM', 0)}")
+    print(f"  BPM fine, nudge the grid   : {c.get('GRID SHIFTED', 0)}")
+    print(f"  Needs a quantized copy     : {c.get('DRIFTS', 0)}")
+    if c.get("NOT GRIDDED"):
+        print(f"  Not gridded yet            : {c.get('NOT GRIDDED', 0)}")
+    other = len(rows) - sum(c.get(s, 0) for s in ("GOOD", "WANDERS", "SET BPM",
+                                                     "GRID SHIFTED", "DRIFTS", "NOT GRIDDED"))
+    if other:
+        print(f"  Couldn't check             : {other}")
+    print("-----------------------------------------")
+    print(f"Full list: {xlsx}")
+    return rows
+
+
+def _write_playlist_xlsx(rows, path, title):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    colours = {"GOOD": "C6EFCE", "WANDERS": "E2EFDA", "SET BPM": "FFEB9C",
+               "GRID SHIFTED": "DDEBF7", "DRIFTS": "FFC7CE", "NOT GRIDDED": "FFEB9C"}
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "playlist"
+    ws.append([f"Playlist: {title}"])
+    ws["A1"].font = Font(bold=True, size=12)
+    ws.append(["#", "Track", "Traktor BPM", "Verdict", "What to do",
+               "Suggested BPM", "Beat drift vs your grid (ms)",
+               "Grid vs kick (ms, + = grid early)", "Best possible drift (ms)",
+               "File"])
+    for c in ws[2]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="404040")
+        c.alignment = Alignment(wrap_text=True, vertical="center")
+    for r in rows:
+        ws.append([r["n"], r["name"], round(r["cur"], 2) if r["cur"] else "",
+                   r["verdict"], r["todo"], r["suggest"] if r["suggest"] else "",
+                   round(r["span"]) if r.get("span") == r.get("span") and r.get("span") is not None else "",
+                   round(r["anchor"]) if r.get("anchor") == r.get("anchor") and r.get("anchor") is not None else "",
+                   round(r["best_span"]) if r.get("best_span") == r.get("best_span") and r.get("best_span") is not None else "",
+                   r["path"]])
+        fill = colours.get(r.get("status"))
+        if fill:
+            ws.cell(row=ws.max_row, column=4).fill = PatternFill("solid", fgColor=fill)
+    for j, w in enumerate([4, 46, 11, 16, 70, 12, 14, 16, 14, 60], 1):
+        ws.column_dimensions[ws.cell(row=2, column=j).column_letter].width = w
+    ws.freeze_panes = "A3"
+    wb.save(path)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 def main(argv=None):
@@ -458,12 +814,20 @@ def main(argv=None):
     pt = sub.add_parser("triage")
     pt.add_argument("--collection", required=True)
     pt.add_argument("--out", default="output")
+    pp = sub.add_parser("playlist", help="read-only grid check of one playlist")
+    pp.add_argument("name", help='playlist name, e.g. "Telugu Dance"')
+    pp.add_argument("folder_hint", nargs="?", default=None,
+                    help="part of the folder name, if several playlists share the name")
+    pp.add_argument("--collection", required=True)
+    pp.add_argument("--out", default="output")
 
     args = p.parse_args(argv)
     if args.cmd == "scan":
         scan(args.folders, args.out, args.collection, args.drift_ms)
     elif args.cmd == "triage":
         triage(args.collection, args.out)
+    elif args.cmd == "playlist":
+        playlist_check(args.collection, args.name, args.folder_hint, args.out)
     else:
         fix(args.folders, args.out, args.collection, args.drift_ms, args.apply,
             getattr(args, "warp", False))
